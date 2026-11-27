@@ -1,7 +1,6 @@
 // Aula 1 — obstacle_avoider
 // Lê o lidar (/scan) e publica velocidades (/cmd_vel): anda para frente e
 // gira no lugar quando há um obstáculo dentro de um cone à frente do robô.
-// Complete os TODO. Compile com: cd ~/workshop_ws && colcon build --packages-select ttbot
 
 #include <algorithm>
 #include <cmath>
@@ -16,20 +15,25 @@
 class ObstacleAvoider : public rclcpp::Node {
 public:
   ObstacleAvoider() : Node("obstacle_avoider") {
-    // Parâmetros (a tarefa da Aula 1 é transformá-los em parâmetros; já deixamos prontos)
-    max_speed_     = declare_parameter("max_speed", 0.15);      // m/s (o Burger vai até ~0.22)
-    turn_speed_    = declare_parameter("turn_speed", 0.8);      // rad/s
-    safe_distance_ = declare_parameter("safe_distance", 0.5);   // m
-    cone_deg_      = declare_parameter("cone_deg", 30.0);       // meia-abertura do cone frontal
-    // Confira o tipo esperado com: ros2 topic info -v /cmd_vel
-    use_stamped_   = declare_parameter("use_stamped", true);    // TwistStamped (true) ou Twist (false)
+    max_speed_     = declare_parameter("max_speed", 0.15);
+    turn_speed_    = declare_parameter("turn_speed", 0.8);
+    safe_distance_ = declare_parameter("safe_distance", 0.5);
+    cone_deg_      = declare_parameter("cone_deg", 30.0);
+    use_stamped_   = declare_parameter("use_stamped", true);
 
-    // TODO 1: criar o publisher de "cmd_vel".
-    //   Se use_stamped_ for true, crie pub_stamped_ (geometry_msgs::msg::TwistStamped);
-    //   senão, crie pub_ (geometry_msgs::msg::Twist). Fila de 10 mensagens.
+    // TODO 1: publisher de cmd_vel, no tipo certo
+    if (use_stamped_) {
+      pub_stamped_ = create_publisher<geometry_msgs::msg::TwistStamped>("cmd_vel", 10);
+    } else {
+      pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
+    }
 
-    // TODO 2: assinar "scan" (sensor_msgs::msg::LaserScan) com QoS de sensor,
-    //   rclcpp::SensorDataQoS(), chamando on_scan(*msg) no callback (use uma lambda).
+    // TODO 2: assinar o scan com QoS de sensor
+    sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+      "scan", rclcpp::SensorDataQoS(),
+      [this](const sensor_msgs::msg::LaserScan::SharedPtr msg) {
+        on_scan(*msg);
+      });
   }
 
 private:
@@ -37,18 +41,26 @@ private:
     const double half_cone = cone_deg_ * M_PI / 180.0;
     float min_dist = std::numeric_limits<float>::infinity();
 
-    // TODO 3: percorrer scan.ranges e guardar em min_dist a menor leitura válida
-    //   dentro do cone frontal (|ângulo| <= half_cone).
-    //   - ângulo do raio i: scan.angle_min + i * scan.angle_increment
-    //   - o lidar do TurtleBot3 vai de 0 a 2*pi: normalize com atan2(sin(a), cos(a))
-    //   - leitura válida: std::isfinite(r) e range_min <= r <= range_max
-    (void)half_cone;  // remova estas duas linhas quando usar half_cone e scan
-    (void)scan;
+    // TODO 3: menor leitura válida dentro do cone frontal
+    for (size_t i = 0; i < scan.ranges.size(); ++i) {
+      const float r = scan.ranges[i];
+      if (!std::isfinite(r) || r < scan.range_min || r > scan.range_max) {
+        continue;  // leitura inválida
+      }
+      double a = scan.angle_min + static_cast<double>(i) * scan.angle_increment;
+      a = std::atan2(std::sin(a), std::cos(a));  // normaliza para [-pi, pi]
+      if (std::fabs(a) <= half_cone) {
+        min_dist = std::min(min_dist, r);
+      }
+    }
 
     geometry_msgs::msg::Twist cmd;
-    // TODO 4: se min_dist < safe_distance_, girar no lugar (cmd.angular.z);
-    //   senão, andar para frente (cmd.linear.x).
-    (void)min_dist;   // remova esta linha quando usar min_dist
+    // TODO 4: girar se houver obstáculo perto, senão andar para frente
+    if (min_dist < safe_distance_) {
+      cmd.angular.z = turn_speed_;
+    } else {
+      cmd.linear.x = max_speed_;
+    }
 
     publish(cmd);
   }
