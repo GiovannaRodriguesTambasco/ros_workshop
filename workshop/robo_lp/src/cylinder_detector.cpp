@@ -3,12 +3,12 @@
 // instante em que foram capturadas, acha cada cilindro em cada máscara e publica:
 //   /vision/detections  vision_msgs/Detection2DArray: cor, caixa e centro de cada cilindro
 //   /vision/annotated   a imagem crua da câmera, republicada com as caixas e os centroides
-// Complete os TODO 1 a 8 (o 9 é extensão).
 // Compile com: cd ~/workshop_ws && colcon build --packages-select robo_lp
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -49,20 +49,28 @@ public:
   CylinderDetector() : Node("cylinder_detector") {
     declare_parameter("min_area", 200.0);   // px²: manchas menores são ignoradas
 
-    // TODO 1: criar det_pub_ (Detection2DArray em "/vision/detections") e img_pub_
-    //   (Image em "/vision/annotated"), os dois com fila de 10.
+    // TODO 1: publishers das detecções e da imagem anotada
+    det_pub_ = create_publisher<Detection2DArray>("/vision/detections", 10);
+    img_pub_ = create_publisher<Image>("/vision/annotated", 10);
 
-    // TODO 2: casar a imagem com as quatro máscaras do mesmo instante (mesmo header.stamp).
-    //   a) img_sub_.subscribe(this, "/camera/image_raw", rmw_qos_profile_sensor_data);
-    //      e mask_sub_[i].subscribe(...) com "/vision/mask/" + kCores[i], para i de 0 a 3.
-    //   b) sync_ = std::make_shared<Sync>(img_sub_, mask_sub_[0], ..., mask_sub_[3], 10);
-    //   c) sync_->registerCallback(std::bind(&CylinderDetector::on_sync, this,
-    //        std::placeholders::_1, ..., std::placeholders::_5));
-    //   on_sync só é chamado quando chegam as 5 mensagens com o mesmo instante.
+    // TODO 2: casar a imagem com as quatro máscaras do mesmo instante
+    img_sub_.subscribe(this, "/camera/image_raw", rmw_qos_profile_sensor_data);
+    for (size_t i = 0; i < kCores.size(); ++i) {
+      mask_sub_[i].subscribe(this, "/vision/mask/" + kCores[i], rmw_qos_profile_sensor_data);
+    }
+    sync_ = std::make_shared<Sync>(img_sub_, mask_sub_[0], mask_sub_[1],
+                                   mask_sub_[2], mask_sub_[3], 10);
+    sync_->registerCallback(std::bind(&CylinderDetector::on_sync, this,
+      std::placeholders::_1, std::placeholders::_2, std::placeholders::_3,
+      std::placeholders::_4, std::placeholders::_5));
 
-    // TODO 9 (extensão): assinar "/camera/camera_info" (sensor_msgs::msg::CameraInfo) com
-    //   rclcpp::SensorDataQoS() e guardar fx_ = msg->k[0] e cx0_ = msg->k[2]
-    //   (K = [fx 0 cx; 0 fy cy; 0 0 1], guardada por linhas em msg->k).
+    // TODO 9 (extensão): guardar fx e cx do camera_info para calcular o ângulo do cilindro
+    info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
+      "/camera/camera_info", rclcpp::SensorDataQoS(),
+      [this](const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
+        fx_ = msg->k[0];
+        cx0_ = msg->k[2];
+      });
   }
 
 private:
@@ -70,17 +78,24 @@ private:
   std::vector<Achado> detectar(const cv::Mat & mask) {
     const double min_area = get_parameter("min_area").as_double();
     std::vector<Achado> achados;
-    // TODO 4: achar os contornos externos das manchas brancas:
-    //   std::vector<std::vector<cv::Point>> contornos;
-    //   cv::findContours(mask, contornos, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-    //   e percorrer cada contorno c fazendo os TODO 5 a 7.
-    // TODO 5: pular o contorno se cv::contourArea(c) < min_area (ruído, cilindro muito longe).
-    // TODO 6: o centroide da mancha, pelos momentos da imagem: cv::Moments m = cv::moments(c);
-    //   cx = m.m10 / m.m00 e cy = m.m01 / m.m00 (pule se m.m00 == 0).
-    //   m00 é a área; m10 e m01 são as somas de x e de y dos pixels.
-    // TODO 7: a caixa é cv::boundingRect(c); guarde achados.push_back({cx, cy, caixa}).
-    (void)mask;
-    (void)min_area;
+
+    // TODO 4: contornos externos das manchas brancas
+    std::vector<std::vector<cv::Point>> contornos;
+    cv::findContours(mask, contornos, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+
+    for (const auto & c : contornos) {
+      // TODO 5: ignorar manchas pequenas (ruído, cilindro muito longe)
+      if (cv::contourArea(c) < min_area) continue;
+
+      // TODO 6: centroide pelos momentos da imagem
+      const cv::Moments m = cv::moments(c);
+      if (m.m00 == 0.0) continue;
+      const double cx = m.m10 / m.m00;
+      const double cy = m.m01 / m.m00;
+
+      // TODO 7: caixa delimitadora
+      achados.push_back({cx, cy, cv::boundingRect(c)});
+    }
     return achados;
   }
 
@@ -90,9 +105,15 @@ private:
     const std::array<Image::ConstSharedPtr, 4> masks = {m0, m1, m2, m3};
     cv::Mat anotada;
     Detection2DArray deteccoes;
-    // TODO 3: converter img para BGR numa cópia onde vamos desenhar:
-    //   anotada = cv_bridge::toCvCopy(img, "bgr8")->image;  e deteccoes.header = img->header.
-    if (anotada.empty()) return;   // apague esta linha quando fizer o TODO 3
+
+    // TODO 3: cópia BGR da imagem, onde vamos desenhar, e header das detecções
+    try {
+      anotada = cv_bridge::toCvCopy(img, "bgr8")->image;
+    } catch (const cv_bridge::Exception & e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "cv_bridge: %s", e.what());
+      return;
+    }
+    deteccoes.header = img->header;
     std::string resumo;
 
     for (size_t i = 0; i < kCores.size(); ++i) {
@@ -101,28 +122,44 @@ private:
       const cv::Mat mask = cv_bridge::toCvShare(masks[i], "mono8")->image;
       for (const auto & a : detectar(mask)) {
         const cv::Rect & r = a.caixa;
-        // TODO 8: para cada cilindro achado:
-        //   a) montar um vision_msgs::msg::Detection2D d: d.header = img->header, d.id = cor,
-        //      uma vision_msgs::msg::ObjectHypothesisWithPose hip com hip.hypothesis.class_id = cor
-        //      e hip.hypothesis.score = 1.0 em d.results; a caixa em d.bbox (o centro da caixa em
-        //      d.bbox.center.position.x/.y, a largura e a altura em d.bbox.size_x/size_y).
-        //      Acrescente d em deteccoes.detections.
-        //   b) desenhar em anotada: cv::rectangle(anotada, r, desenho, 2) e um cv::circle de raio 4,
-        //      preenchido (-1), no centroide (a.cx, a.cy).
-        std::string rotulo = cor;
-        (void)r;
 
-        // TODO 9 (extensão): com fx_ e cx0_ (do camera_info), o ângulo do cilindro em relação ao
-        //   eixo da câmera é atan2(cx0_ - a.cx, fx_) (positivo à esquerda, como o yaw do robô).
-        //   Acrescente-o em graus ao rotulo.
+        // TODO 8a: preencher um Detection2D por cilindro
+        vision_msgs::msg::Detection2D d;
+        d.header = img->header;
+        d.id = cor;
+        vision_msgs::msg::ObjectHypothesisWithPose hip;
+        hip.hypothesis.class_id = cor;
+        hip.hypothesis.score = 1.0;
+        d.results.push_back(hip);
+        d.bbox.center.position.x = r.x + r.width / 2.0;
+        d.bbox.center.position.y = r.y + r.height / 2.0;
+        d.bbox.size_x = r.width;
+        d.bbox.size_y = r.height;
+        deteccoes.detections.push_back(d);
+
+        // TODO 8b: desenhar a caixa e o centroide
+        cv::rectangle(anotada, r, desenho, 2);
+        cv::circle(anotada, cv::Point(cvRound(a.cx), cvRound(a.cy)), 4, desenho, -1);
+
+        std::string rotulo = cor;
+
+        // TODO 9 (extensão): ângulo do cilindro em relação ao eixo da câmera
+        if (fx_ > 0.0) {
+          const double ang = std::atan2(cx0_ - a.cx, fx_) * 180.0 / M_PI;
+          char buf[24];
+          std::snprintf(buf, sizeof(buf), " %.0f deg", ang);
+          rotulo += buf;
+        }
+
         cv::putText(anotada, rotulo, cv::Point(r.x, std::max(r.y - 6, 12)),
                     cv::FONT_HERSHEY_SIMPLEX, 0.5, desenho, 1);
         resumo += (resumo.empty() ? "" : ", ") + rotulo;
       }
     }
 
-    // TODO 8 (continuação): publicar deteccoes em det_pub_ e a imagem anotada em img_pub_:
-    //   *cv_bridge::CvImage(img->header, "bgr8", anotada).toImageMsg()
+    // TODO 8c: publicar as detecções e a imagem anotada
+    det_pub_->publish(deteccoes);
+    img_pub_->publish(*cv_bridge::CvImage(img->header, "bgr8", anotada).toImageMsg());
 
     if (!resumo.empty()) {
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000, "cilindros: %s", resumo.c_str());
