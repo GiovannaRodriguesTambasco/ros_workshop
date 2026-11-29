@@ -2,9 +2,9 @@
 // Lê a câmera (/camera/image_raw), separa cada cor com uma máscara HSV e publica
 //   /vision/mask/<cor>  máscara de cada cor (mono8: 255 onde a cor aparece, 0 no resto)
 // O que fazer com as máscaras (achar os cilindros) fica para a Aula 5.
-// Complete os TODO 1 a 6 (o 7 é extensão).
 // Compile com: cd ~/workshop_ws && colcon build --packages-select robo_lp
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <utility>
@@ -36,28 +36,43 @@ public:
       declare_parameter(cor, limites);
     }
 
-    // TODO 1: para cada cor, criar em mask_pubs_[cor] um publisher de sensor_msgs::msg::Image
-    //   no tópico "/vision/mask/" + cor, com fila de 10.
+    // TODO 1: um publisher de máscara por cor
+    for (const auto & [cor, limites] : kCoresPadrao) {
+      mask_pubs_[cor] = create_publisher<sensor_msgs::msg::Image>("/vision/mask/" + cor, 10);
+    }
 
-    // TODO 2: assinar "/camera/image_raw" com rclcpp::SensorDataQoS(), chamando on_image(msg).
-    //   O callback recebe sensor_msgs::msg::Image::ConstSharedPtr.
+    // TODO 2: assinar a câmera com QoS de sensor
+    sub_ = create_subscription<sensor_msgs::msg::Image>(
+      "/camera/image_raw", rclcpp::SensorDataQoS(),
+      [this](const sensor_msgs::msg::Image::ConstSharedPtr msg) { on_image(msg); });
   }
 
 private:
   // Devolve a máscara (CV_8UC1) dos pixels de hsv dentro dos limites l.
   static cv::Mat mascara(const cv::Mat & hsv, const std::vector<int64_t> & l) {
-    // TODO 3: se l[0] <= l[3], um único cv::inRange(hsv, cv::Scalar(mínimos), cv::Scalar(máximos), mask).
-    //   Senão (vermelho), junte duas faixas com cv::bitwise_or:
-    //   H de 0 até l[3]  e  H de l[0] até 179 (S e V iguais nas duas).
-    (void)l;
-    return cv::Mat::zeros(hsv.size(), CV_8UC1);
+    // TODO 3: uma faixa de matiz, ou duas (vermelho) juntas com bitwise_or
+    cv::Mat mask;
+    if (l[0] <= l[3]) {
+      cv::inRange(hsv, cv::Scalar(l[0], l[1], l[2]), cv::Scalar(l[3], l[4], l[5]), mask);
+    } else {
+      cv::Mat baixa, alta;
+      cv::inRange(hsv, cv::Scalar(0, l[1], l[2]), cv::Scalar(l[3], l[4], l[5]), baixa);
+      cv::inRange(hsv, cv::Scalar(l[0], l[1], l[2]), cv::Scalar(179, l[4], l[5]), alta);
+      cv::bitwise_or(baixa, alta, mask);
+    }
+    return mask;
   }
 
   void on_image(const sensor_msgs::msg::Image::ConstSharedPtr & msg) {
     cv::Mat hsv;
-    // TODO 4: converter a mensagem em cv::Mat BGR com cv_bridge::toCvShare(msg, "bgr8")->image
-    //   e depois para HSV com cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV).
-    if (hsv.empty()) return;   // apague esta linha quando fizer o TODO 4
+    // TODO 4: mensagem -> BGR -> HSV
+    try {
+      const cv::Mat frame = cv_bridge::toCvShare(msg, "bgr8")->image;
+      cv::cvtColor(frame, hsv, cv::COLOR_BGR2HSV);
+    } catch (const cv_bridge::Exception & e) {
+      RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 5000, "cv_bridge: %s", e.what());
+      return;
+    }
 
     const int k = static_cast<int>(get_parameter("kernel_size").as_int());
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k, k));
@@ -71,15 +86,19 @@ private:
       }
       cv::Mat mask = mascara(hsv, limites);
 
-      // TODO 5: limpar a máscara com cv::morphologyEx(mask, mask, ...): primeiro cv::MORPH_OPEN
-      //   (apaga pontinhos soltos), depois cv::MORPH_CLOSE (fecha furos), com kernel.
+      // TODO 5: abertura (apaga pontinhos) e depois fechamento (fecha furos)
+      cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
+      cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
 
-      // TODO 6: publicar a máscara em mask_pubs_[cor]:
-      //   *cv_bridge::CvImage(msg->header, "mono8", mask).toImageMsg()
-      //   O header igual ao da câmera (mesmo instante) é o que a Aula 5 usa para casar imagem e máscaras.
+      // TODO 6: publicar a máscara com o mesmo header da câmera
+      mask_pubs_[cor]->publish(*cv_bridge::CvImage(msg->header, "mono8", mask).toImageMsg());
 
-      // TODO 7 (extensão): contar os pixels brancos com cv::countNonZero(mask) e, se n > 0,
-      //   acrescentar em pixels o texto "<cor>: <n> px" (separado por vírgula).
+      // TODO 7 (extensão): contar os pixels brancos de cada cor
+      const int n = cv::countNonZero(mask);
+      if (n > 0) {
+        if (!pixels.empty()) pixels += ", ";
+        pixels += cor + ": " + std::to_string(n) + " px";
+      }
     }
 
     if (!pixels.empty()) {
